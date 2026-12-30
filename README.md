@@ -18,6 +18,8 @@ on a Raspberry Pi, with a terminal stats/replay tool and a daily ntfy.sh report.
 Placeholders used below: `<admin-user>` is your own login on the Pi, `<pi-ip>`
 is the Pi's address on your network, `<admin-ip>` is each machine that may manage it
 (your computer and the dashboard host), and `<gateway-ip>` is the Pi's router.
+`<dashboard-host>` is the machine that runs the dashboard, `<jump-host>` one you connect
+through, and `<user>` your login on that machine.
 
 ## Repository layout
 
@@ -74,11 +76,15 @@ Host honeypi
 ```
 
 If only another machine may reach port 22222 (for example the dashboard host), connect
-through it by adding `ProxyJump <user>@<jump-host>` to that entry. `<admin-ip>` in step 3
-is then the jump host's address. Your key stays on your computer.
+through it by adding `ProxyJump <user>@<jump-host>` to that entry, and use `ssh honeypi`
+wherever this README says `ssh -p 22222 <admin-user>@<pi-ip>`. `<admin-ip>` in step 3 is
+then the jump host's address instead of your computer's. Your key stays on your computer.
 
-Keep a backup of the admin key: password login is off, so without it you need the SD
-card to get back in (see Troubleshooting).
+If the Pi is behind a second router that forwards 22222 (see Network isolation), use that
+router's address on your home network as `HostName`, and later as `PI_HOST`.
+
+Keep a backup of the admin key: SSH password login is off, so without it you need a screen
+and keyboard or the SD card to get back in (see Lost admin key).
 
 ### 2. Install Cowrie
 
@@ -176,17 +182,19 @@ fail (no LAN access), while `sudo -u cowrie curl -m 5 -I https://example.com` wo
 From a device that isn't `<admin-ip>`, port 22222 must not answer.
 
 If a router also isolates the Pi (see Network isolation), test that layer separately,
-because the Pi's own firewall hides it. Pick a device on your private network with an open
-TCP port, let the Pi's firewall pass it for a moment, then restore the rules:
+because the Pi's own firewall hides it. Pick a device on your home network, **not** the
+honeypot network, with a TCP port that accepts connections from any address. Let the Pi's
+firewall pass it for a moment, then restore the rules:
 
 ```bash
-sudo nft insert rule inet filter output ip daddr <lan-device-ip> accept
-timeout 3 bash -c '</dev/tcp/<lan-device-ip>/<open-port>' && echo REACHABLE || echo blocked
+sudo nft insert rule inet filter output ip daddr <home-device-ip> accept &&
+  { timeout 3 bash -c '</dev/tcp/<home-device-ip>/<open-port>' && echo REACHABLE || echo blocked; }
 sudo nft -f /etc/nftables.conf
 ```
 
-It must print `blocked`. `Connection refused` (the router rejects) and a silent timeout
-(the router drops) both pass, as long as that port does answer from your own network.
+It must print `blocked`; if it prints neither word, the rule wasn't added and nothing was
+tested. `Connection refused` (the router rejects) and a silent timeout (the router drops)
+both pass, as long as the same port answers from your home network.
 
 ### 4. Stats and daily report
 
@@ -302,8 +310,17 @@ address (`<dashboard-ip>`, as the Pi sees it), so it's useless anywhere else.
 ```bash
 PI_HOST=<pi-ip> PI_USER=logpull COWRIE_LOG_TZ=<Region/City> ./setup.sh
 ssh-keygen -t ed25519 -N '' -C cowrie-logpull -f ~/.ssh/cowrie-logpull
-scp -P 22222 pi/cowrie-log-export pi/install-log-export.sh ~/.ssh/cowrie-logpull.pub <admin-user>@<pi-ip>:
 ```
+
+The admin key isn't on the dashboard host, so copy the files to the Pi from your computer,
+from its own clone of this repo:
+
+```bash
+scp <user>@<dashboard-host>:.ssh/cowrie-logpull.pub .
+scp -P 22222 dashboard/pi/cowrie-log-export dashboard/pi/install-log-export.sh cowrie-logpull.pub <admin-user>@<pi-ip>:
+```
+
+With `ProxyJump`, the second command is `scp <files> honeypi:`.
 
 On the Pi, create the account, install its key with the restrictions, and allow the one command:
 
@@ -322,7 +339,12 @@ steps above, set `PI_USER=logpull` in `dashboard/.env` and run `./update.sh` to 
 Then delete the `cowrie-logpull` line from `<admin-user>`'s `~/.ssh/authorized_keys`.
 (`install-log-export.sh logpull` already replaced the old sudoers rule.)
 
-Back on the dashboard host:
+The log pull refuses unknown hosts, so the dashboard host must accept the Pi's host key once.
+Show the real fingerprint on the Pi with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`,
+then on the dashboard host run `ssh -p 22222 logpull@<pi-ip>` and answer `yes` only if it
+matches. `Permission denied` after that is expected.
+
+Back on the dashboard host, from `dashboard/`:
 
 ```bash
 ./update.sh
@@ -335,8 +357,8 @@ systemctl --user enable --now cowrie-dashboard-update.timer
 
 Grafana answers only on the dashboard host itself. From another computer, open a tunnel
 with `ssh -L 3000:127.0.0.1:3000 <user>@<dashboard-host>` or put an HTTPS reverse proxy in
-front of it. Then open http://127.0.0.1:3000 (or the proxy's address) and log in as `admin`. The password is
-`GRAFANA_ADMIN_PASSWORD` in `dashboard/.env`, which git ignores. The timer runs
+front of it. Then open http://127.0.0.1:3000 (or the proxy's address) and log in as
+`admin`. The password is `GRAFANA_ADMIN_PASSWORD` in `dashboard/.env`, which git ignores. The timer runs
 `update.sh` from wherever you ran the `sed` line; if you move the repo, run it again.
 
 To update the stack after pulling repo changes: `./setup.sh` (adds new `.env`
@@ -363,9 +385,11 @@ rely on its own firewall alone: an attacker who gets root on the Pi can turn tha
 router in front of the Pi should:
 
 - forward ports 22 and 23 from the internet to `<pi-ip>`, and nothing else;
-- reject everything from the honeypot network to private ranges: `10.0.0.0/8`,
+- accept only DHCP and DNS from the honeypot network to the router itself, not its admin page;
+- reject everything else from the honeypot network to private ranges: `10.0.0.0/8`,
   `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `169.254.0.0/16`;
-- accept only DHCP and DNS from the honeypot network to the router itself, not its admin page.
+- do the same for IPv6 (`fc00::/7`, `fe80::/10` and your own public prefix), or turn IPv6 off
+  on the honeypot network.
 
 **Behind a second router:** if the Pi's router sits behind your main one, your home network
 is on its WAN side. Letting the honeypot reach "the internet" then also lets it reach your
@@ -399,11 +423,28 @@ Test both layers as described at the end of step 3.
 |---|---|
 | Pasted heredoc never ends (`>` prompt) | Copying from a terminal can add leading spaces, so `EOF` doesn't match; use one-line `echo ... \| sudo tee -a` commands |
 | Long pasted command split in two | Paste shorter lines one at a time |
-| Admin SSH key lost | Password login is off, so use the SD card: shut the Pi down and put the card in a Linux computer. Check that `home/<admin-user>/.ssh/authorized_keys` is a regular file, not a symlink, and append your new public key to it without `sudo`. Unmount before removing the card. Delete the old key's line once the new one works. Never run files from the card |
+| Admin SSH key lost | See Lost admin key below |
 | `etc/cowrie.cfg.dist` not found | Cowrie 3.x bundles defaults in `src/cowrie/data/etc/` |
 | Settings in `etc/cowrie.cfg` ignored | Cowrie was started from another directory; start it from `~/cowrie` |
 | Raw `cowrie.json` times look wrong | Cowrie follows the Pi's timezone but still ends stamps with `Z`, so they are **local time despite the `Z`**. `cowrie-stats` treats them as local. Tell any tool that ingests the logs (Grafana, OpenSearch) to use local time, not UTC. Reports can be off by up to an hour around daylight-saving changes |
 | perl locale warnings over SSH | Your computer sends a locale the Pi lacks; `sudo sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && sudo locale-gen` |
+
+### Lost admin key
+
+SSH password login is off, but your account's password still works with a screen and
+keyboard. If you can log in that way, add a new public key to `~/.ssh/authorized_keys`.
+Otherwise use the SD card:
+
+1. Shut the Pi down with its power button if it has one. If not, unplug it once the activity
+   light is quiet; this carries a small risk of file damage.
+2. Put the card in a Linux computer. Check that `home/<admin-user>/.ssh` is a real folder and
+   `authorized_keys` in it a regular file, not symlinks: an attacker with root could point
+   them at files on your computer. Never run anything from the card.
+3. Append your new public key **without** `sudo`. If permission is denied, your user ID differs
+   from the file's owner; only then, and only after the symlink check, append with
+   `sudo tee -a`, which keeps the owner and permissions.
+4. Unmount the card before removing it, then start the Pi.
+5. Once the new key works, delete the old key's line.
 
 ## Next steps
 
