@@ -341,8 +341,9 @@ Then delete the `cowrie-logpull` line from `<admin-user>`'s `~/.ssh/authorized_k
 
 The log pull refuses unknown hosts, so the dashboard host must accept the Pi's host key once.
 Show the real fingerprint on the Pi with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`,
-then on the dashboard host run `ssh -p 22222 logpull@<pi-ip>` and answer `yes` only if it
-matches. `Permission denied` after that is expected.
+then on the dashboard host run `ssh -p 22222 logpull@<pi-ip>`, with exactly the address you
+set as `PI_HOST`, and answer `yes` only if it matches. `Permission denied` after that is
+expected.
 
 Back on the dashboard host, from `dashboard/`:
 
@@ -437,9 +438,10 @@ Otherwise use the SD card:
 
 1. Shut the Pi down with its power button if it has one. If not, unplug it once the activity
    light is quiet; this carries a small risk of file damage.
-2. Put the card in a Linux computer. Check that `home/<admin-user>/.ssh` is a real folder and
-   `authorized_keys` in it a regular file, not symlinks: an attacker with root could point
-   them at files on your computer. Never run anything from the card.
+2. Put the card in a Linux computer. Check that
+   `realpath <card-mount>/home/<admin-user>/.ssh/authorized_keys` prints that same path back:
+   an attacker with root could have used symlinks to point it at files on your computer.
+   Never run anything from the card.
 3. Append your new public key **without** `sudo`. If permission is denied, your user ID differs
    from the file's owner; only then, and only after the symlink check, append with
    `sudo tee -a`, which keeps the owner and permissions.
