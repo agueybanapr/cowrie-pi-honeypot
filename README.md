@@ -73,6 +73,13 @@ Host honeypi
     User <admin-user>
 ```
 
+If only another machine may reach port 22222 (for example the dashboard host), connect
+through it by adding `ProxyJump <user>@<jump-host>` to that entry. `<admin-ip>` in step 3
+is then the jump host's address. Your key stays on your computer.
+
+Keep a backup of the admin key: password login is off, so without it you need the SD
+card to get back in (see Troubleshooting).
+
 ### 2. Install Cowrie
 
 ```bash
@@ -168,6 +175,19 @@ Verify the firewall, on the Pi: `sudo -u cowrie curl -m 5 http://<gateway-ip>/` 
 fail (no LAN access), while `sudo -u cowrie curl -m 5 -I https://example.com` works.
 From a device that isn't `<admin-ip>`, port 22222 must not answer.
 
+If a router also isolates the Pi (see Network isolation), test that layer separately,
+because the Pi's own firewall hides it. Pick a device on your private network with an open
+TCP port, let the Pi's firewall pass it for a moment, then restore the rules:
+
+```bash
+sudo nft insert rule inet filter output ip daddr <lan-device-ip> accept
+timeout 3 bash -c '</dev/tcp/<lan-device-ip>/<open-port>' && echo REACHABLE || echo blocked
+sudo nft -f /etc/nftables.conf
+```
+
+It must print `blocked`. `Connection refused` (the router rejects) and a silent timeout
+(the router drops) both pass, as long as that port does answer from your own network.
+
 ### 4. Stats and daily report
 
 ```bash
@@ -244,8 +264,9 @@ Re-run it after updating the repo to install the new scripts and sandbox setting
 
 ## Dashboard (Grafana)
 
-Optional dashboard that runs on your own computer in Docker: totals, graphs over
-time, an attack map, top lists and session drill-down. Your computer pulls logs
+Optional dashboard that runs in Docker on a separate, always-on machine (the dashboard
+host, for example a home server), never on the honeypot: totals, graphs over
+time, an attack map, top lists and session drill-down. The dashboard host pulls logs
 from the Pi over SSH, and the Pi never connects back. Captured text files (scripts up
 to 256 KiB) are copied too, so they can be read on the Sample page; they are verified by
 hash, stored as text, and never run. Binaries and terminal recordings stay on the Pi.
@@ -272,7 +293,7 @@ by hash.
 
 ### Setup
 
-On your computer, from `dashboard/`:
+On the dashboard host, from `dashboard/`:
 
 The dashboard logs in as `logpull`, a separate account that can do only one thing:
 run `cowrie-log-export` as `cowrie`. Its key is also limited to your dashboard host's
@@ -301,7 +322,7 @@ steps above, set `PI_USER=logpull` in `dashboard/.env` and run `./update.sh` to 
 Then delete the `cowrie-logpull` line from `<admin-user>`'s `~/.ssh/authorized_keys`.
 (`install-log-export.sh logpull` already replaced the old sudoers rule.)
 
-Back on your computer:
+Back on the dashboard host:
 
 ```bash
 ./update.sh
@@ -312,7 +333,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now cowrie-dashboard-update.timer
 ```
 
-Open http://127.0.0.1:3000 and log in as `admin`. The password is
+Grafana answers only on the dashboard host itself. From another computer, open a tunnel
+with `ssh -L 3000:127.0.0.1:3000 <user>@<dashboard-host>` or put an HTTPS reverse proxy in
+front of it. Then open http://127.0.0.1:3000 (or the proxy's address) and log in as `admin`. The password is
 `GRAFANA_ADMIN_PASSWORD` in `dashboard/.env`, which git ignores. The timer runs
 `update.sh` from wherever you ran the `sed` line; if you move the repo, run it again.
 
@@ -324,7 +347,8 @@ settings and fixes permissions), then `docker compose up -d --wait db grafana` a
 
 - Each pull includes log files changed in the last 14 days, so keep the gap
   between pulls shorter than that.
-- The timer runs while you're logged in and catches up afterwards.
+- The timer is a user timer, so it runs only while you're logged in and catches up
+  afterwards. On a server, run `sudo loginctl enable-linger <user>` once to keep it running.
 - `COWRIE_LOG_TZ` must match the Pi's timezone, because Cowrie stamps local time. Grafana shows all times in this timezone too.
 - Run `./fetch-geoip.sh` about monthly. It keeps the old database if the download
   isn't a complete, valid MaxMind file. IP locations are approximate:
@@ -332,14 +356,35 @@ settings and fixes permissions), then `docker compose up -d --wait db grafana` a
 - The map is drawn from outlines built into Grafana, so your browser contacts no map service and no key is needed.
 - To change dashboards, edit `grafana/make_dashboards.py` and run it.
 
+## Network isolation
+
+Put the Pi on its own network (a VLAN, or a separate port on a second router) and don't
+rely on its own firewall alone: an attacker who gets root on the Pi can turn that off. The
+router in front of the Pi should:
+
+- forward ports 22 and 23 from the internet to `<pi-ip>`, and nothing else;
+- reject everything from the honeypot network to private ranges: `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `169.254.0.0/16`;
+- accept only DHCP and DNS from the honeypot network to the router itself, not its admin page.
+
+**Behind a second router:** if the Pi's router sits behind your main one, your home network
+is on its WAN side. Letting the honeypot reach "the internet" then also lets it reach your
+home network, which is why the private ranges must be blocked explicitly. Forward 22 and 23
+on both routers.
+
+**Port 22222:** never forward it from the internet. On a second router you may forward it for
+one trusted machine on your home network, with the rule limited to that source address.
+
+Test both layers as described at the end of step 3.
+
 ## Safety notes
 
-- When an attacker runs `wget`/`curl`, **the Pi really fetches the URL**. Keep
-  the Pi on an isolated guest network/VLAN, and forward only ports 22 and 23 on
-  the router. Never forward 22222. The Pi's own firewall (step 3) is a second layer:
-  it blocks the Pi from your private network even if the router allows it.
-- Keep the Pi patched: `sudo apt install -y unattended-upgrades`, and update
-  Cowrie (`git pull` and `pip install -e .` as `cowrie`) now and then.
+- When an attacker runs `wget`/`curl`, **the Pi really fetches the URL**, so set up
+  the network isolation above before you forward any ports.
+- Keep the Pi patched. `sudo apt install -y unattended-upgrades` may not cover every
+  repository, so also run `sudo apt update && sudo apt full-upgrade` now and then. Reboot
+  after a kernel update, then check that Cowrie came back: `systemctl is-active cowrie`.
+- Update Cowrie (`git pull` and `pip install -e .` as `cowrie`) now and then.
 - Captured files are live malware. Move them to an isolated analysis VM in a
   password-protected archive (`infected`); never run or open them on a daily-use
   machine.
@@ -354,6 +399,7 @@ settings and fixes permissions), then `docker compose up -d --wait db grafana` a
 |---|---|
 | Pasted heredoc never ends (`>` prompt) | Copying from a terminal can add leading spaces, so `EOF` doesn't match; use one-line `echo ... \| sudo tee -a` commands |
 | Long pasted command split in two | Paste shorter lines one at a time |
+| Admin SSH key lost | Password login is off, so use the SD card: shut the Pi down and put the card in a Linux computer. Check that `home/<admin-user>/.ssh/authorized_keys` is a regular file, not a symlink, and append your new public key to it without `sudo`. Unmount before removing the card. Delete the old key's line once the new one works. Never run files from the card |
 | `etc/cowrie.cfg.dist` not found | Cowrie 3.x bundles defaults in `src/cowrie/data/etc/` |
 | Settings in `etc/cowrie.cfg` ignored | Cowrie was started from another directory; start it from `~/cowrie` |
 | Raw `cowrie.json` times look wrong | Cowrie follows the Pi's timezone but still ends stamps with `Z`, so they are **local time despite the `Z`**. `cowrie-stats` treats them as local. Tell any tool that ingests the logs (Grafana, OpenSearch) to use local time, not UTC. Reports can be off by up to an hour around daylight-saving changes |
